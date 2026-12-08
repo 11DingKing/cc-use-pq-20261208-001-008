@@ -1,6 +1,20 @@
-import { installedConfig } from '../storage.js';
+import { installedConfig, write } from '../storage.js';
 import { count, id, requireThat, utc } from '../wire/values.js';
 import { findStation } from './directory.js';
+
+export function markDeliveriesServed(db, ordinals, now) {
+  if (ordinals.length === 0) {
+    return;
+  }
+  const mark = db.prepare(`
+    UPDATE deliveries
+    SET served_at = COALESCE(served_at, ?), serve_count = serve_count + 1
+    WHERE ordinal = ?
+  `);
+  for (const ordinal of ordinals) {
+    mark.run(now, ordinal);
+  }
+}
 
 export function pendingDeliveries(db, station, now, { after = 0, limit = 50 } = {}) {
   utc(now, 'now');
@@ -12,10 +26,14 @@ export function pendingDeliveries(db, station, now, { after = 0, limit = 50 } = 
     JOIN releases r ON d.topic = r.topic AND d.sequence = r.sequence
     LEFT JOIN receipts a ON a.delivery = d.ordinal
     WHERE d.station = ? AND d.ordinal > ? AND a.delivery IS NULL
+      AND d.archived_at IS NULL
       AND r.issued_at <= ? AND ? < r.expires_at
     ORDER BY d.ordinal LIMIT ?
   `).all(station, after, now, now, limit + 1);
   const page = rows.slice(0, limit);
+  if (page.length > 0) {
+    write(db, () => markDeliveriesServed(db, page.map(row => row.ordinal), now));
+  }
   return {
     station,
     items: page.map(row => ({ cursor: row.ordinal, envelope: JSON.parse(row.envelope) })),

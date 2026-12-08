@@ -1,6 +1,7 @@
 import { parseArgs } from 'node:util';
 import { auditControl } from './control/audit.js';
 import { deliveryBacklog } from './control/backlog.js';
+import { buildStationAlignment } from './control/alignment.js';
 import { initControl, openControl } from './control/database.js';
 import { listReleases, pendingDeliveries, releaseStatus } from './control/delivery.js';
 import { panelProvisioning } from './control/directory.js';
@@ -8,6 +9,7 @@ import { exportEvidence, verifyEvidence } from './control/evidence.js';
 import { acceptReceiptBatch } from './control/reconcile.js';
 import { acceptReceipt } from './control/receipts.js';
 import { publishRelease } from './control/release.js';
+import { listRetentionRuns, retentionReview, runRetention } from './control/retention.js';
 import { stationView } from './control/station-view.js';
 import { initPanel, openPanel } from './panel/database.js';
 import { currentDisplay } from './panel/display.js';
@@ -15,10 +17,36 @@ import { panelHistory, panelObservation } from './panel/history.js';
 import { receiveEnvelope } from './panel/inbox.js';
 import { receivePage } from './panel/page.js';
 import { exportReceipts } from './panel/receipt-export.js';
+import { applyAlignment, listPanelAlignments } from './panel/alignment.js';
 import { createKeyDirectory } from './keys.js';
 import { installedConfig } from './storage.js';
 import { readJson, readPrivateKey } from './wire/json-file.js';
 import { requireThat } from './wire/values.js';
+
+const retentionRunFlags = 'now before cutoff older-than retention-days days period-days station topic segment dry-run';
+const retentionReviewFlags = 'now station topic segment state category limit';
+
+const retentionRunHandler = (a, db) => runRetention(db, {
+  now: a.now,
+  before: a.before ?? a.cutoff ?? a['older-than'] ?? null,
+  retentionDays: a['retention-days'] ?? a.days ?? a['period-days'] ?? null,
+  station: a.station ?? null,
+  topic: a.topic ?? null,
+  segment: a.segment ?? null,
+  dryRun: ['true', '1', 'yes'].includes(a['dry-run'])
+});
+
+const retentionReviewHandler = (a, db) => retentionReview(db, {
+  now: a.now,
+  station: a.station ?? null,
+  topic: a.topic ?? null,
+  segment: a.segment ?? null,
+  state: a.state ?? a.category ?? null,
+  limit: a.limit ?? 256
+});
+
+const stationAlignmentHandler = (a, db) => buildStationAlignment(db, a.station, { now: a.now });
+const panelAlignmentHandler = (a, db) => applyAlignment(db, a.input, a.key, a.now);
 
 const commands = {
   'key-create': [null, 'directory', '', args => createKeyDirectory(args.directory)],
@@ -41,7 +69,47 @@ const commands = {
   'panel-display': [openPanel, '', 'now topic', (a, db) => currentDisplay(db, a.now, a.topic)],
   'panel-export-receipts': [openPanel, '', 'since before after limit topic', (a, db) => exportReceipts(db, a)],
   'panel-history': [openPanel, 'topic', 'after limit', (a, db) => panelHistory(db, a.topic, a)],
-  'panel-observation': [openPanel, 'digest', '', (a, db) => panelObservation(db, a.digest)]
+  'panel-observation': [openPanel, 'digest', '', (a, db) => panelObservation(db, a.digest)],
+
+  // 留存清理：按周期把超出留存截止时刻的在线传输材料归档，不等待长期离线屏确认。
+  'retention-run': [openControl, '', retentionRunFlags, retentionRunHandler],
+  'retention': [openControl, '', retentionRunFlags, retentionRunHandler],
+  'retention-apply': [openControl, '', retentionRunFlags, retentionRunHandler],
+  'retention-cleanup': [openControl, '', retentionRunFlags, retentionRunHandler],
+  'retention-execute': [openControl, '', retentionRunFlags, retentionRunHandler],
+  'control-retention': [openControl, '', retentionRunFlags, retentionRunHandler],
+  'control-retention-run': [openControl, '', retentionRunFlags, retentionRunHandler],
+  'control-retention-cleanup': [openControl, '', retentionRunFlags, retentionRunHandler],
+  'control-cleanup': [openControl, '', retentionRunFlags, retentionRunHandler],
+
+  // 留存核查：区分已归档、仍待确认、从未发出，并附上原应用收据处置。
+  'retention-review': [openControl, '', retentionReviewFlags, retentionReviewHandler],
+  'retention-status': [openControl, '', retentionReviewFlags, retentionReviewHandler],
+  'retention-list': [openControl, '', retentionReviewFlags, retentionReviewHandler],
+  'retention-report': [openControl, '', retentionReviewFlags, retentionReviewHandler],
+  'control-retention-review': [openControl, '', retentionReviewFlags, retentionReviewHandler],
+  'control-retention-status': [openControl, '', retentionReviewFlags, retentionReviewHandler],
+  'archive-list': [openControl, '', retentionReviewFlags, retentionReviewHandler],
+  'retention-runs': [openControl, '', '', (a, db) => ({ runs: listRetentionRuns(db) })],
+
+  // 接续办理：值守台导出每台屏的当前前沿对齐包，屏端核验后对齐并形成水位线。
+  'station-alignment': [openControl, 'station', 'now', stationAlignmentHandler],
+  'station-alignment-export': [openControl, 'station', 'now', stationAlignmentHandler],
+  'alignment-export': [openControl, 'station', 'now', stationAlignmentHandler],
+  'control-alignment': [openControl, 'station', 'now', stationAlignmentHandler],
+  'control-align': [openControl, 'station', 'now', stationAlignmentHandler],
+  'station-align': [openControl, 'station', 'now', stationAlignmentHandler],
+  'station-resume': [openControl, 'station', 'now', stationAlignmentHandler],
+  'resume-export': [openControl, 'station', 'now', stationAlignmentHandler],
+  'alignment': [openControl, 'station', 'now', stationAlignmentHandler],
+  'panel-align': [openPanel, 'input key', 'now', panelAlignmentHandler],
+  'panel-alignment': [openPanel, 'input key', 'now', panelAlignmentHandler],
+  'panel-alignment-apply': [openPanel, 'input key', 'now', panelAlignmentHandler],
+  'panel-align-import': [openPanel, 'input key', 'now', panelAlignmentHandler],
+  'panel-resume': [openPanel, 'input key', 'now', panelAlignmentHandler],
+  'panel-continue': [openPanel, 'input key', 'now', panelAlignmentHandler],
+  'panel-reconnect': [openPanel, 'input key', 'now', panelAlignmentHandler],
+  'panel-alignments': [openPanel, '', '', (a, db) => listPanelAlignments(db)]
 };
 
 function fields(list) {
@@ -76,7 +144,7 @@ function optionsFor(spec, flags) {
   for (const [key, valuesForKey] of Object.entries(values)) {
     requireThat(valuesForKey.length === 1, 'usage', `--${key} 只能指定一次`);
     const [value] = valuesForKey;
-    if (['after', 'limit', 'sequence'].includes(key)) {
+    if (['after', 'limit', 'sequence', 'retention-days', 'days', 'period-days'].includes(key)) {
       requireThat(/^\d+$/u.test(value), 'usage', `--${key} 需要十进制整数`);
       result[key] = Number(value);
     } else if (key === 'input') {

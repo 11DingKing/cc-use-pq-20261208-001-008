@@ -15,7 +15,7 @@ const schema = configTable + `
 
   CREATE TABLE heads (
     topic TEXT PRIMARY KEY,
-    digest TEXT NOT NULL REFERENCES observations(envelope_digest),
+    digest TEXT NOT NULL,
     sequence INTEGER NOT NULL CHECK (sequence > 0),
     issuer TEXT NOT NULL,
     audience_kind TEXT NOT NULL,
@@ -29,6 +29,22 @@ const schema = configTable + `
   CREATE TABLE panel_clock (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     last_seen TEXT NOT NULL
+  ) STRICT;
+
+  CREATE TABLE alignment_checkpoints (
+    digest TEXT PRIMARY KEY,
+    station TEXT NOT NULL,
+    applied_at TEXT NOT NULL,
+    document TEXT NOT NULL,
+    result TEXT NOT NULL
+  ) STRICT;
+
+  CREATE TABLE topic_watermarks (
+    topic TEXT PRIMARY KEY,
+    sequence INTEGER NOT NULL CHECK (sequence > 0),
+    digest TEXT NOT NULL,
+    alignment_digest TEXT NOT NULL,
+    aligned_at TEXT NOT NULL
   ) STRICT;
 `;
 

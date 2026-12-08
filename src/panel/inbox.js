@@ -4,7 +4,7 @@ import { fingerprint, signBody, signer, verifySigned } from '../wire/signing.js'
 import { requireThat, utc } from '../wire/values.js';
 import { advanceClock } from './clock.js';
 
-function checkRecipient(envelope, config) {
+export function checkRecipient(envelope, config) {
   const { body } = envelope;
   requireThat(body.station === config.station.id && body.segment === config.station.segment,
     'wrong_recipient', 'Envelope is addressed to a different station or segment');
@@ -19,7 +19,13 @@ function resolveHead(db, body, digest) {
     requireThat(head.issuer === body.issuer && head.audience_kind === body.audience.kind
       && head.audience_id === body.audience.id,
     'topic_scope_conflict', 'Envelope changes the pinned topic issuer or audience');
-    requireThat(body.sequence !== head.sequence, 'sequence_conflict', 'This sequence is bound to a different envelope');
+    if (body.sequence === head.sequence) {
+      requireThat(head.digest === digest, 'sequence_conflict',
+        'This sequence is bound to a different envelope');
+      // The same envelope is already the persisted frontier (for example it was
+      // introduced by a retention alignment before its transport copy arrived).
+      return { outcome: 'applied', headSequence: body.sequence, headDigest: digest };
+    }
     requireThat(body.sequence > head.sequence ? body.issuedAt >= head.issued_at : body.issuedAt <= head.issued_at,
       'inconsistent_order', 'The envelope issue time conflicts with the known sequence order');
   }
@@ -29,7 +35,7 @@ function resolveHead(db, body, digest) {
   return { outcome: 'applied', headSequence: body.sequence, headDigest: digest };
 }
 
-function persistHead(db, body, digest) {
+export function persistHead(db, body, digest) {
   db.prepare(`
     INSERT INTO heads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(topic) DO UPDATE SET digest = excluded.digest,
@@ -57,7 +63,14 @@ export function receiveEnvelope(db, input, privateKey, now) {
     requireThat(!conflicting, 'sequence_conflict', 'This sequence is bound to different content');
     advanceClock(db, now);
     assertReceivingWindow(body, now);
-    const decision = resolveHead(db, body, digest);
+    let decision = resolveHead(db, body, digest);
+    const watermark = db.prepare('SELECT sequence, digest FROM topic_watermarks WHERE topic = ?')
+      .get(body.topic);
+    if (decision.outcome === 'applied' && watermark && body.sequence < watermark.sequence) {
+      // A retention alignment already established a newer frontier. Material
+      // still sitting at a transport point must never revive a withdrawn topic.
+      decision = { outcome: 'superseded', headSequence: watermark.sequence, headDigest: watermark.digest };
+    }
     const receipt = signBody('receipt', {
       version: WIRE_VERSION,
       station: body.station,
